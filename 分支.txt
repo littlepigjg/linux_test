@@ -1,0 +1,123 @@
+**完全可以做到，而且这个“分支套分支”的玩法，恰恰是 `git worktree` 最能体现威力的时候。**
+
+只要满足一个**铁律**：**同一个 Git 仓库下，不能有两个文件夹同时检出“名字相同”的本地分支。** 因为你的 5 个主分支和 10 个子分支名字都不相同（比如 `feature-A` 和 `feature-A-1`），所以完全没问题。
+
+下面我给你画一张**操作地图**，照着做就能实现你想要的“树形文件夹结构”。
+
+---
+
+### 第一步：构思你的文件夹布局（视觉化）
+
+假设你的主项目在 `~/my-main-project`，执行完所有操作后，你的硬盘目录会是这样（15个文件夹同时存在）：
+
+```text
+~/projects/  (你的工作区根目录)
+├── my-main-project/      (主仓库，停留在 main 分支，不动它)
+├── repo-A/               (对应分支 feature-A)
+├── repo-B/               (对应分支 feature-B)
+├── repo-C/               (对应分支 feature-C)
+├── repo-D/               (对应分支 feature-D)
+├── repo-E/               (对应分支 feature-E)
+├── repo-A-1/             (对应分支 feature-A-1，由 A 衍生)
+├── repo-A-2/             (对应分支 feature-A-2，由 A 衍生)
+├── repo-B-1/             (对应分支 feature-B-1，由 B 衍生)
+├── repo-B-2/             (对应分支 feature-B-2，由 B 衍生)
+└── ... (以此类推，直到 E-2)
+```
+
+---
+
+### 第二步：具体操作命令（照抄执行）
+
+打开终端，进入你的**主项目根目录**（假设是 `~/my-main-project`，当前在 `main` 分支且已拉取最新代码）。
+
+#### 1. 生成 5 个一级分支（文件夹）
+```bash
+cd ~/my-main-project
+
+# 基于远程最新的 main，生成 5 个一级分支文件夹
+git worktree add -b feature-A ../repo-A origin/main
+git worktree add -b feature-B ../repo-B origin/main
+git worktree add -b feature-C ../repo-C origin/main
+git worktree add -b feature-D ../repo-D origin/main
+git worktree add -b feature-E ../repo-E origin/main
+```
+
+> **注意**：这 5 个文件夹和你原来的主项目平级，都在 `~/` 下。
+
+#### 2. 让每个一级分支，再“生出”两个二级分支（文件夹）
+这里的关键点是：**二级分支要基于“本地的”一级分支来创建**，而不是基于 `origin/main`，这样才能继承一级分支的代码。
+
+```bash
+# 针对 feature-A，生出两个儿子
+git worktree add -b feature-A-1 ../repo-A-1 feature-A
+git worktree add -b feature-A-2 ../repo-A-2 feature-A
+
+# 针对 feature-B
+git worktree add -b feature-B-1 ../repo-B-1 feature-B
+git worktree add -b feature-B-2 ../repo-B-2 feature-B
+
+# 针对 feature-C
+git worktree add -b feature-C-1 ../repo-C-1 feature-C
+git worktree add -b feature-C-2 ../repo-C-2 feature-C
+
+# ... 以此类推，把 D 和 E 也各生成两个
+```
+
+---
+
+### 第三步：设置推送目标（各回各家）
+
+虽然你已经有了本地分支，但第一次推送时，需要告诉 Git 远程仓库里对应的分支叫什么名字。
+
+分别进入每个二级文件夹（例如 `cd ../repo-A-1`），执行：
+
+```bash
+# 推送并设置上游，以后直接 git push 即可
+git push -u origin feature-A-1
+```
+
+对剩下的 9 个二级分支（以及 5 个一级分支，如果想推送的话）重复此操作。
+
+---
+
+### 第四步：日常开发和提交
+
+- **同时修改**：你可以在 VSCode 里同时打开 `repo-A`、`repo-A-1`、`repo-A-2` 这三个文件夹，它们互不干扰，修改各自的文件。
+- **提交推送**：
+  - 在 `repo-A-1` 里改了代码，`git add .`，`git commit -m "xxx"`，`git push` → 代码去到远程的 `feature-A-1` 分支。
+  - 在 `repo-A-2` 里改了代码，同样操作 → 代码去到远程的 `feature-A-2` 分支。
+  - **完全独立，互不影响**。
+
+---
+
+### ⚠️ 极其重要的三点进阶提醒（避免翻车）
+
+1. **父子分支的“血缘”只体现在创建时**  
+   二级分支（如 `feature-A-1`）虽然基于 `feature-A` 创建，但创建之后，**它们就是平级的独立分支了**。  
+   如果你在 `repo-A`（`feature-A`）里提交了新代码，`repo-A-1` 文件夹里**并不会自动更新**。如果想让二级分支包含一级分支的最新改动，需要在 `repo-A-1` 文件夹里手动执行：`git merge feature-A` 或 `git rebase feature-A`。
+
+2. **删除文件夹必须走“正规流程”**  
+   比如某天你不想用 `repo-A-1` 了，**千万不要直接右键删除文件夹**！一定要在终端执行：
+   ```bash
+   git worktree remove ../repo-A-1
+   ```
+   否则 Git 的内部残留记录会越堆越多。
+
+3. **如何查看当前所有分支和文件夹的对应关系？**  
+   任何时候，在主项目根目录执行：
+   ```bash
+   git worktree list
+   ```
+   它会清晰列出每个文件夹的路径、当前检出的本地分支以及最新的提交哈希，方便你管理这 15 个文件夹。
+
+---
+
+### 总结你的需求实现路径
+
+- **5 个主分支（一级）**：基于 `origin/main` 创建。
+- **每个主分支衍生 2 个分支（二级）**：基于对应的**本地**一级分支创建。
+- **同时独立修改**：靠 `git worktree` 生成的独立物理文件夹实现。
+- **推送到独立分支**：每个文件夹设置不同的 `-u` 上游分支。
+
+这个方案既节省硬盘（15个文件夹共用一份 `.git` 对象库），又逻辑清晰。如果不小心在某个二级分支里改错了，想退回最初创建时的样子，可以随时在对应文件夹里 `git reset --hard feature-A`（回到爸爸当初的样子）。放胆去试吧，有问题随时问我！🚀

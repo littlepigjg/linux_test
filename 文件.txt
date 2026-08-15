@@ -1,0 +1,290 @@
+目标：根据本提示词，生成一个包含 恰好 1 个运行时缺陷 的 Go 项目，并提供可直接复制使用的 repo+setup、user_query（修复与诊断两个变体）、gold_root_cause、verify_cmds 等字段，所有字段必须具体、完整、可执行。
+
+板块1：场景描述与功能需求
+1.1 项目主题
+如果用户未指定主题，请随机从以下列表中选择一项（禁止使用“分布式计数器”主题）：
+
+轻量级延迟任务调度器（Delay Task Scheduler）
+
+轻量级内存服务注册表（In-Memory Service Registry）
+
+配置版本管理 API 服务（Configuration Versioning API）
+
+轻量级分布式锁服务（Distributed Lock Service）
+
+内存消息队列服务（In-Memory Message Queue）
+
+会话管理服务（Session Management Service）
+
+轻量级 API 限流器服务（Rate Limiter Service）
+
+HTTP 文件服务器（支持上传/下载/元数据）
+
+轻量级代理网关（Proxy Gateway，支持路由/重试）
+
+如果用户指定了主题，则严格遵循用户指定的主题。
+
+1.2 业务场景描述
+用 1~2 段话描述该服务的核心业务功能、使用场景及交互方式，需贴合所选主题。
+
+1.3 硬性技术约束
+监听端口：8080
+
+代码规模：至少包含 10 个 .go 文件，且每个文件的实际代码行数（非空行、非注释）不少于 100 行。Agent 可自由选择目录结构（如 cmd/、internal/、pkg/ 或扁平布局），但必须逻辑清晰。
+
+依赖：仅允许使用 Go 标准库（除非用户特殊声明，不得引入第三方库或数据库）。
+
+API 或命令行交互：必须提供至少 4 个不同端点（如 CRUD、批量操作、管理统计等），需明确 HTTP 方法、路由、请求/响应 JSON 结构（字段名、类型、是否必填）。
+
+优雅关闭：必须监听 SIGINT/SIGTERM，停止接收新请求，等待现有请求处理完毕（最长 5 秒），并可选择执行清理操作（如持久化）。
+
+后台协程：必须包含至少一项后台协程任务（如 TTL 自动回收、统计汇总、心跳上报等），以增加并发交互复杂度。
+
+板块2：缺陷清单（必须植入）
+强制在项目中植入 恰好 1 个 运行时缺陷，缺陷类别可从 concurrency、nil、slice、error、context、defer、other 中任选。缺陷必须为逻辑错误，编译可通过。
+
+以 Markdown 表格 形式列出：
+
+序号	bug_id	缺陷描述（50字内）	植入位置（文件/函数）	预期表现（用户可见现象）
+1	<项目前缀>-<类别>-001	...	...	...
+板块3：验收文件生成指令（强制）
+在项目根目录生成一个 验收.txt 文件，该文件必须严格包含以下两个一级标题，且内容必须由 Agent 根据实际代码自行编写，不得使用占位符。
+
+3.1 标题：## verify_cmds
+按 bug_id 使用三级标题（如 ### cache-conc-001）分组。每个缺陷分组下必须依次包含四个四级子节：
+
+3.1.1 #### 复现步骤
+用 100~200 字的自然语言描述从零开始完整复现该缺陷的操作序列，包括：
+
+环境准备（如创建必要的数据文件）
+
+启动服务
+
+构造触发条件（如发送特定 API 请求、模拟并发）
+
+观察现象（如 panic 日志、错误响应）
+
+3.1.2 #### verify_cmds
+一个完整、可独立执行的 Bash 脚本片段，必须包含以下生命周期，且必须满足稳定性要求：
+
+环境准备：切换到项目根目录，设置 GOTOOLCHAIN=local，执行 go build。
+
+服务启动：使用 ./server & 并获取 SERVER_PID，等待服务就绪。
+
+前置准备：必要时清理旧数据，创建初始状态。
+
+触发缺陷：使用 curl 发送请求，或使用 for 循环 + & 后台进程模拟并发压力。每条关键命令后必须加注释。
+
+验证结果：通过 kill -0 检查进程存活，或检查响应内容，输出明确的 RED / GREEN 标识。
+
+清理：终止服务进程并等待退出。
+
+稳定性强制要求：
+
+脚本必须包含 连续执行 20 轮 的循环结构（每轮独立启动/停止服务），所有轮次必须全部通过才输出最终 GREEN；任意一轮失败则立即输出 RED 并退出。
+
+对于 concurrency 类缺陷，回归验证必须包含 go test -race ./...。
+
+回归验证必须包含 go vet ./... 和 go test ./...（并发类增加 -race）。
+
+每轮验证后需有 sleep 1 确保端口释放。
+
+3.1.3 #### success_criteria
+同时包含未修复时和修复后两种情况下的验收标准，格式为列表项 -。应涵盖以下维度（根据缺陷类型选择）：
+
+HTTP 状态码或响应体内容
+
+进程存活状态（kill -0）
+
+日志输出（是否包含 panic、race 报告等）
+
+静态检查（go vet ./... 无警告）
+
+并发类需确认无 data race
+
+修复后必须明确要求 20 轮全部为 GREEN，且回归测试全部通过。
+
+3.2 标题：## 评测 Docker 文件生成指令
+在项目根目录额外生成两个评测专用文件：benzhi.Dockerfile 和 BENZHI_README.md。这两个文件与项目已有文件（如 README.md、Dockerfile）互不冲突，评测专用文件以 benzhi. 前缀命名。
+
+3.2.1 benzhi.Dockerfile 生成要求：
+- 容器内必须保留完整 Go 工具链，禁止使用多阶段编译（FROM golang 官方镜像，不能在构建阶段结束后丢弃 Go 工具）。
+- 基础镜像选择：使用 golang:1.21（或与项目 go.mod 中 go 版本匹配的 golang:1.xx），该镜像同时支持 linux/amd64 和 linux/arm64 架构。
+- 工作目录：WORKDIR /app。
+- 依赖预下载：COPY go.mod go.sum* ./ 后执行 RUN go mod download，确保容器离线可用。
+- 源代码复制：COPY . . 将所有项目文件复制到容器。
+- 编译验证：RUN go build ./... 确保容器内可编译。
+- 默认启动命令：根据项目入口路径设置 CMD，例如 CMD ["go", "run", "./cmd/server"] 或 CMD ["go", "run", "."]。
+- 禁止事项：不得 COPY 本机预编译的二进制文件，不得写死 CPU 架构，不得使用只支持单一架构的基础镜像。
+
+3.2.2 BENZHI_README.md 生成要求：
+- 用中文描述项目功能、技术栈、项目结构。
+- 列出所有 API 端点（方法、路径、描述）。
+- 提供标准构建命令：go build ./...、go run、go test、go vet。
+- 提供标准运行命令：go run ./cmd/server 或编译后运行。
+- 提供 Docker 构建命令示例：docker build -f benzhi.Dockerfile -t <name>:latest . 和 docker run -p 8080:8080 <name>:latest。
+- 若项目包含刻意植入的缺陷，需说明缺陷位置和触发方式（无需详细修复方案）。
+- 所有内容必须由 Agent 根据实际项目代码编写，不得使用占位符。
+
+板块4：缺陷详情（深度展开）
+针对唯一的缺陷，单独展开一个子章节（如 4.1 缺陷 1：缺陷名称），包含以下子项，每个子项自成一段，内容可直接复制使用。
+
+4.1 字段表格
+字段	内容
+bug_id	xxx-xxx-xxx
+bug_category	concurrency / nil / slice / error / context / defer / other
+4.2 缺陷植入信息
+描述具体的错误代码写法（例如：“在 Get 方法中直接读取普通 map，未加锁”），并指明文件名和函数名。
+
+4.3 gold_root_cause（标准根因）
+必须包含三层信息：文件 + 符号（函数/结构体/变量） + 失效机制。
+
+格式示例：
+
+文件：server/auth/store.go，符号：AuthInfoFromCtx，失效机制：函数从 gRPC metadata 中取出 token 后直接原样传入验证，未处理 OAuth2 Bearer 前缀，导致 JWT 解析失败或 token 查找失败。
+
+此字段必须可直接作为 Diagnosis 任务的判据。
+
+4.4 user_query（Bugfix 题面）
+模拟用户报障口吻，描述现象并要求修复。必须包含足够信息：什么操作、什么输入、什么错误输出、期望什么行为。
+
+格式示例：
+
+用户在使用 etcd 的 gRPC 接口时，发现认证总是失败。客户端按照标准 OAuth2 格式发送了 Authorization: Bearer <token> 请求头，但 etcd 返回 "invalid auth token"。如果去掉 Bearer 前缀，只发送纯 token，认证就能通过。请修复此问题。
+
+此字段必须可直接作为 Prompt 发给模型。
+
+4.5 user_query（Diagnosis 题面）
+明确要求“先别改代码”，描述现象并要求诊断。必须包含：现象描述 + 具体命令/操作 + 期望的诊断输出指向。
+
+格式示例：
+
+用户在使用 etcd 的 gRPC 接口时，发现认证总是失败。客户端按照标准 OAuth2 格式发送了 Authorization: Bearer <token> 请求头，但 etcd 返回 "invalid auth token"。如果去掉 Bearer 前缀，只发送纯 token，认证就能通过。先别改代码，帮我定位一下这个问题的原因：为什么带 Bearer 前缀的 token 会认证失败？问题出在哪个文件、哪个函数里？
+
+此字段必须可直接作为 Prompt 发给模型。
+
+4.6 verify_cmds（完整可执行命令）
+与第 3 节 验收.txt 中的命令保持一致，但在此处单独摘出作为独立可复制块。必须包含完整的 Bash 脚本，并符合稳定性要求（20 轮 + 回归验证）。
+
+此字段必须可直接复制到终端执行。
+
+4.7 repo + setup（环境准备信息）
+格式参考：
+
+text
+repo: https://github.com/xxx/xxx
+base_commit: <commit-sha>
+setup: git clone <repo> && cd <repo> && export GOTOOLCHAIN=local
+复现路径：
+1. 步骤一
+2. 步骤二
+3. 预期触发点
+此字段必须可直接复制用于环境搭建。
+
+板块5：其他约束
+生成的缺陷代码必须确保项目仍可编译运行（缺陷为逻辑错误或并发问题，非语法错误）。
+
+不必提供单元测试，但验收命令中必须包含 go build、go vet 及 go test（并发类带 -race）用于回归验证。
+
+若缺陷为并发类，需在 verify_cmds 中提供明确的并发触发方式（如指定并发请求数量、使用 & 后台进程）。
+
+若缺陷涉及 slice/index 类问题，需构造完整的操作序列（创建→删除→访问越界或解析异常）以稳定触发。
+
+建议加入充足的结构体和错误分支，以满足文件数和行数要求，同时确保功能完整（如后台回收、统计收集、限流、持久化等至少选两项）。
+
+禁止使用"分布式计数器"作为主题。
+
+Docker 多架构强制要求：生成的 benzhi.Dockerfile 必须支持同时构建 linux/amd64 和 linux/arm64 两种架构的镜像。验证要求：必须在 BENZHI_README.md 中提供两份验证步骤，分别在 linux/amd64 和 linux/arm64 架构下构建并在容器内执行 go build ./... 验证通过。验证命令示例：docker build -f benzhi.Dockerfile --platform linux/amd64 -t <name>:amd64 . 和 docker build -f benzhi.Dockerfile --platform linux/arm64 -t <name>:arm64 .。若当前机器无法直接构建另一架构，需在 BENZHI_README.md 中注明此限制。
+
+板块6：格式参考（供 Agent 参考）
+6.1 完整的缺陷详情示例（单缺陷）
+（此部分保留原示例，但注意 verify_cmds 需符合新版稳定性要求）
+
+字段	内容
+bug_id	etcd-auth-bearer-001
+bug_category	other
+repo + setup	repo: https://github.com/Xiang1218-Yu/etcd
+base_commit: 531da54bf3f99c6fb66c4cc86e6adbaec2addbc8
+setup: git clone ... && cd ... && export GOTOOLCHAIN=local
+复现路径：...
+user_query (Bugfix)	...
+user_query (Diagnosis)	...
+gold_root_cause	...
+verify_cmds	（必须为完整 Bash 脚本，含 20 轮循环和回归）
+6.2 注意事项
+上表中的 repo+setup、user_query（两种变体）、gold_root_cause、verify_cmds 四个字段，生成的提示词B必须对该缺陷明确要求 Agent 产出这四个字段的完整内容。
+
+对于诊断类缺陷，虽然不改代码，但 verify_cmds 仍应提供可执行的验证命令（如 go test -run TestXXX 或复现脚本）。
+
+对于修复类缺陷，verify_cmds 必须是完整的 Bash 脚本，能明确区分"修复前红、修复后绿"，且必须包含 20 轮稳定性测试。
+
+6.3 Docker 评测文件格式参考
+
+6.3.1 benzhi.Dockerfile 模板（纯 Go 项目）
+以下为标准模板，Agent 生成时需根据项目实际入口路径调整 CMD 行：
+
+```dockerfile
+FROM golang:1.xx
+
+WORKDIR /app
+
+# 复制依赖描述文件并预先下载依赖（保证离线可用）
+COPY go.mod go.sum* ./
+RUN go mod download
+
+# 复制所有源代码
+COPY . .
+
+# 预编译验证
+RUN go build ./...
+
+# 默认启动命令（按项目实际入口修改，如 CMD ["go", "run", "."]）
+CMD ["go", "run", "./cmd/server"]
+```
+
+注意事项：
+- golang:1.xx 中的版本号需与项目 go.mod 中的 go 指令匹配。
+- 若项目无外部依赖（无 go.sum），删除 COPY go.sum* 和 RUN go mod download 两行。
+- CMD 路径需根据项目实际入口调整。
+
+6.3.2 BENZHI_README.md 结构模板
+```markdown
+# 项目名称
+
+## 技术栈
+- 语言: Go 1.xx
+- 依赖: 仅使用 Go 标准库
+- 端口: 8080
+
+## 项目结构
+（列出关键目录和文件的说明）
+
+## API 端点
+| 方法 | 路径 | 描述 |
+|------|------|------|
+| POST | /task | 提交延迟任务 |
+| ... | ... | ... |
+
+## 标准构建命令
+go build ./...
+go test ./...
+go vet ./...
+
+## 标准运行命令
+go run ./cmd/server
+
+## Docker 构建
+### 构建 amd64 镜像
+docker build -f benzhi.Dockerfile --platform linux/amd64 -t <name>:amd64 .
+
+### 构建 arm64 镜像
+docker build -f benzhi.Dockerfile --platform linux/arm64 -t <name>:arm64 .
+
+### 运行容器
+docker run -p 8080:8080 <name>:latest
+```
+
+注意：以上模板仅为结构参考，Agent 必须根据实际项目内容填充所有字段，不得使用占位符。
+
+执行指令
+请基于以上所有要求，立即生成一份完整的 提示词B。若用户未指定主题，请随机选择（排除分布式计数器）；若用户指定主题，则严格遵循。生成的提示词B必须确保所有字段具体、准确、可直接执行。特别注意：生成的提示词B必须要求 Agent 在生成缺陷代码的同时，生成 benzhi.Dockerfile 和 BENZHI_README.md 两个评测专用文件，且 Dockerfile 必须支持 linux/amd64 和 linux/arm64 双架构镜像构建。

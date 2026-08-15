@@ -1,0 +1,121 @@
+## verify_cmds
+
+### delay-concur-001
+
+#### 复现步骤
+
+1. 将项目代码置于 ~/delay-scheduler，设置 GOTOOLCHAIN=local，编译服务。
+2. 启动服务：./server &
+3. 构造并发触发：使用 curl 并发提交 10 个任务（延迟 5 秒），同时并发查询和取消这些任务（每个任务约 20 个并发请求）。
+4. 观察现象：服务进程可能在数秒后崩溃，终端输出 fatal error: concurrent map read and map write，kill -0 检查失败。
+
+#### verify_cmds
+
+```bash
+#!/bin/bash
+set -e
+ROOT_DIR=~/delay-scheduler
+cd "$ROOT_DIR"
+export GOTOOLCHAIN=local
+
+run_regression() {
+    go vet ./...
+    go test -race ./...
+}
+
+run_single_round_concur() {
+    local round=$1
+    echo "=== Concurrency Round $round ==="
+    go build -o server ./cmd/server
+    ./server &
+    SERVER_PID=$!
+    sleep 1
+
+    for i in {1..10}; do
+        curl -s -X POST http://localhost:8080/task \
+            -H "Content-Type: application/json" \
+            -d "{\"id\":\"t$i\",\"delay_sec\":5,\"payload\":\"p$i\"}" > /dev/null &
+        curl -s http://localhost:8080/task/t$i > /dev/null &
+        curl -s -X DELETE http://localhost:8080/task/t$i > /dev/null &
+    done
+    wait
+
+    if kill -0 $SERVER_PID 2>/dev/null; then
+        echo "GREEN: process alive"
+    else
+        echo "RED: process crashed"
+        kill -9 $SERVER_PID 2>/dev/null || true
+        exit 1
+    fi
+
+    run_regression || { echo "RED: regression failed"; exit 1; }
+    kill -TERM $SERVER_PID
+    sleep 1
+}
+
+for round in {1..20}; do
+    run_single_round_concur $round
+done
+echo "ALL 20 CONCURRENCY ROUNDS PASSED – GREEN"
+```
+
+#### success_criteria
+
+未修复：20 轮中至少一轮出现 RED（进程崩溃），go test -race 可能报告 data race。
+修复后：20 轮全部 GREEN，go vet 和 go test -race 无警告/无 race。
+
+### delay-slice-001
+
+#### 复现步骤
+
+1. 将项目代码置于 ~/delay-scheduler，设置 GOTOOLCHAIN=local，编译服务。
+2. 启动服务：./server &
+3. 直接调用 GET /stats（服务刚启动，尚无任何任务执行）。
+4. 观察响应：服务应返回 JSON，但实际会 panic 并退出（因为内部访问了空切片的索引 9）。若已提交过至少 10 个任务，则不会触发，因此必须在启动后立即调用。
+
+#### verify_cmds
+
+```bash
+#!/bin/bash
+set -e
+ROOT_DIR=~/delay-scheduler
+cd "$ROOT_DIR"
+export GOTOOLCHAIN=local
+
+run_regression() {
+    go vet ./...
+    go test ./...
+}
+
+run_single_round_slice() {
+    local round=$1
+    echo "=== Slice Round $round ==="
+    go build -o server ./cmd/server
+    ./server &
+    SERVER_PID=$!
+    sleep 1
+
+    RESP=$(curl -s -w "%{http_code}" http://localhost:8080/stats -o /dev/null)
+    if [ "$RESP" -eq 200 ]; then
+        echo "GREEN: stats endpoint returned 200"
+    else
+        echo "RED: stats endpoint failed (likely panic) – http code $RESP"
+        kill -9 $SERVER_PID 2>/dev/null || true
+        exit 1
+    fi
+
+    run_regression || { echo "RED: regression failed"; exit 1; }
+    kill -TERM $SERVER_PID
+    sleep 1
+}
+
+for round in {1..20}; do
+    run_single_round_slice $round
+done
+echo "ALL 20 SLICE ROUNDS PASSED – GREEN"
+```
+
+#### success_criteria
+
+未修复：20 轮中至少一轮出现 RED（/stats 返回非 200 或服务崩溃）。
+修复后：20 轮全部 GREEN，/stats 正常返回 JSON，无 panic，静态检查通过。

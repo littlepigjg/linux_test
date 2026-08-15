@@ -1,0 +1,372 @@
+# Docker 镜像验证与截图提示词（供其他 Agent 使用）
+
+## 目标
+运行 Go 项目的 Docker 镜像，按照规范要求输出需要截图的内容。本提示词适用于「初始代码含 Bug」类型的项目。
+
+## 前置条件
+- 项目已构建为 Docker 镜像（使用 benzhi.Dockerfile）
+- 本机 Docker 可用
+- 项目根目录包含源代码
+
+---
+
+## Agent 执行步骤
+
+### 步骤 1：确定项目信息
+
+```bash
+# 读取项目信息
+PROJECT_NAME=$(basename $(pwd))
+PROJECT_DIR=$(pwd)
+
+# 读取 go.mod 获取 Go 版本
+GO_VERSION=$(grep "^go " go.mod | awk '{print $2}')
+
+# 确定入口路径（检查 cmd/ 目录）
+if [ -d "cmd" ]; then
+    # 找到 cmd 下的第一个子目录作为入口
+    ENTRY_PATH="./cmd/$(ls cmd/ | head -1)"
+else
+    ENTRY_PATH="."
+fi
+
+# 确定端口（从 config 或 main 文件中读取默认值）
+HOST_PORT=8080
+
+echo "项目: $PROJECT_NAME"
+echo "Go版本: $GO_VERSION"
+echo "入口: $ENTRY_PATH"
+echo "端口: $HOST_PORT"
+```
+
+### 步骤 2：启动容器
+
+```bash
+cd "$PROJECT_DIR"
+
+# 清理旧容器
+docker stop "${PROJECT_NAME}-test" 2>/dev/null || true
+docker rm "${PROJECT_NAME}-test" 2>/dev/null || true
+
+# 运行容器（挂载项目目录）
+docker run -d \
+  --name "${PROJECT_NAME}-test" \
+  -p "${HOST_PORT}:${HOST_PORT}" \
+  -v "${PROJECT_DIR}:/app" \
+  -w /app \
+  "${PROJECT_NAME}:amd64" \
+  go run "${ENTRY_PATH}"
+
+# 等待服务就绪
+sleep 3
+```
+
+### 步骤 3：截图点 1 — 编译验证
+
+**需要截图的内容**：`go build ./...` 的成功输出
+
+```bash
+echo "========================================"
+echo "截图点 1: 编译验证（go build ./...）"
+echo "========================================"
+
+docker exec "${PROJECT_NAME}-test" go build ./...
+
+echo "✅ 编译通过（无输出即为成功）"
+echo ""
+```
+
+### 步骤 4：截图点 2 — 依赖离线验证
+
+**需要截图的内容**：确认 `go build` 时没有 `downloading` 字样
+
+```bash
+echo "========================================"
+echo "截图点 2: 依赖离线验证"
+echo "（不应出现 downloading 字样）"
+echo "========================================"
+
+# 清理编译缓存重新构建，检查是否有 downloading
+docker exec "${PROJECT_NAME}-test" sh -c '
+    go clean -cache
+    go build ./... 2>&1 | grep -i "downloading" || echo "✅ 无 downloading 字样，依赖已离线可用"
+'
+
+echo ""
+```
+
+### 步骤 5：截图点 3 — 缺陷 1 复现
+
+**需要截图的内容**：触发并发 map 读写 panic
+
+```bash
+echo "========================================"
+echo "截图点 3: 缺陷 1 复现（并发 map 读写）"
+echo "========================================"
+
+# 重启容器
+docker restart "${PROJECT_NAME}-test"
+sleep 2
+
+# 并发触发：提交任务 + 并发查询/取消
+for i in $(seq 1 20); do
+    curl -s -X POST "http://localhost:${HOST_PORT}/task" \
+        -H "Content-Type: application/json" \
+        -d "{\"id\":\"bug1-test-$i\",\"delay_sec\":10,\"payload\":\"test\"}" > /dev/null &
+    curl -s "http://localhost:${HOST_PORT}/task/bug1-test-$i" > /dev/null &
+    curl -s -X DELETE "http://localhost:${HOST_PORT}/task/bug1-test-$i" > /dev/null &
+done
+wait
+
+# 查看日志是否有 panic
+docker logs "${PROJECT_NAME}-test" 2>&1 | grep -E "(panic|concurrent map)" || echo "未触发缺陷 1（可能需要更多并发）"
+
+echo ""
+echo "如果看到 'concurrent map read and map write' 或 'panic' 字样，请截图"
+echo ""
+```
+
+### 步骤 6：截图点 4 — 缺陷 2 复现
+
+**需要截图的内容**：访问空的 stats 接口触发切片越界 panic
+
+```bash
+echo "========================================"
+echo "截图点 4: 缺陷 2 复现（切片索引越界）"
+echo "========================================"
+
+# 重启容器清空状态
+docker restart "${PROJECT_NAME}-test"
+sleep 2
+
+# 立即请求 stats（此时 executedTimes 切片为空）
+echo "请求 GET /stats（服务刚启动，尚无任务执行记录）:"
+curl -s -w "\nHTTP状态码: %{http_code}\n" "http://localhost:${HOST_PORT}/stats"
+
+# 查看日志是否有 panic
+sleep 1
+docker logs "${PROJECT_NAME}-test" 2>&1 | grep -E "(panic|index out of range)" || echo "未触发缺陷 2"
+
+echo ""
+echo "如果看到 'index out of range' 或 'panic' 字样，请截图"
+echo ""
+```
+
+### 步骤 7：截图点 5 — 正常 API 响应
+
+**需要截图的内容**：触发缺陷后 API 正常返回的对比截图
+
+```bash
+echo "========================================"
+echo "截图点 5: 正常 API 响应（对比）"
+echo "========================================"
+
+# 健康检查
+echo "--- 健康检查 ---"
+curl -s "http://localhost:${HOST_PORT}/health"
+echo ""
+
+# 提交任务
+echo "--- 提交任务 ---"
+curl -s -X POST "http://localhost:${HOST_PORT}/task" \
+    -H "Content-Type: application/json" \
+    -d '{"id":"normal-test","delay_sec":5,"payload":"normal"}'
+echo ""
+
+# 查询任务
+echo "--- 查询任务 ---"
+curl -s "http://localhost:${HOST_PORT}/task/normal-test"
+echo ""
+
+echo ""
+```
+
+### 步骤 8：生成 BUG_REPRO.md
+
+**需要生成的文件**：BUG_REPRO.md（缺陷复现文档）
+
+```bash
+echo "========================================"
+echo "生成 BUG_REPRO.md"
+echo "========================================"
+
+cat > BUG_REPRO.md << 'EOF'
+# Bug 复现文档
+
+## 缺陷 1：并发 map 读写（delay-concur-001）
+
+**现象**：高并发下服务 panic，输出 "concurrent map read and map write"
+
+**复现步骤**：
+1. 启动服务
+2. 并发提交 20 个延迟 10 秒的任务
+3. 同时并发查询和取消这些任务
+4. 观察服务日志出现 panic
+
+**错误信息**：
+```
+fatal error: concurrent map read and map write
+```
+
+**截图位置**：见截图点 3
+
+---
+
+## 缺陷 2：切片索引越界（delay-slice-001）
+
+**现象**：服务刚启动时访问 /stats 接口触发 panic
+
+**复现步骤**：
+1. 重启服务（清空所有状态）
+2. 立即调用 GET /stats
+3. 服务因访问空切片的索引 9 而 panic
+
+**错误信息**：
+```
+panic: runtime error: index out of range [9] with length 0
+```
+
+**截图位置**：见截图点 4
+EOF
+
+echo "✅ BUG_REPRO.md 已生成"
+echo ""
+```
+
+### 步骤 9：截图汇总
+
+```bash
+echo "========================================"
+echo "所有截图点汇总"
+echo "========================================"
+echo ""
+echo "截图点 1: 编译验证（go build ./... 成功）"
+echo "  → 终端中 go build 无错误输出"
+echo ""
+echo "截图点 2: 依赖离线验证（无 downloading 字样）"
+echo "  → 确认 go build 不需要联网"
+echo ""
+echo "截图点 3: 缺陷 1 复现（并发 map 读写）"
+echo "  → 终端中出现 'concurrent map read and map write' panic"
+echo ""
+echo "截图点 4: 缺陷 2 复现（切片索引越界）"
+echo "  → 终端中出现 'index out of range' panic"
+echo ""
+echo "截图点 5: 正常 API 响应（对比）"
+echo "  → /health 和 /task 接口正常返回"
+echo ""
+echo "========================================"
+echo "验证完成，清理容器"
+echo "========================================"
+
+# 清理
+docker stop "${PROJECT_NAME}-test" 2>/dev/null || true
+docker rm "${PROJECT_NAME}-test" 2>/dev/null || true
+
+echo "✅ 所有截图点已输出，请截取上述内容"
+```
+
+---
+
+## 快速执行脚本
+
+将以下内容保存为 `verify_and_screenshot.sh`，Agent 可直接执行：
+
+```bash
+#!/bin/bash
+set -e
+
+PROJECT_NAME="${1:-$(basename $(pwd))}"
+HOST_PORT="${2:-8080}"
+PROJECT_DIR="$(pwd)"
+
+echo "=== Docker 镜像验证与截图 ==="
+echo "项目: $PROJECT_NAME"
+echo "端口: $HOST_PORT"
+echo ""
+
+cd "$PROJECT_DIR"
+
+# 清理旧容器
+docker stop "${PROJECT_NAME}-test" 2>/dev/null || true
+docker rm "${PROJECT_NAME}-test" 2>/dev/null || true
+
+# 确定入口
+if [ -d "cmd" ]; then
+    ENTRY_PATH="./cmd/$(ls cmd/ | head -1)"
+else
+    ENTRY_PATH="."
+fi
+
+# 启动容器
+echo "[启动容器] docker run ... ${ENTRY_PATH}"
+docker run -d \
+  --name "${PROJECT_NAME}-test" \
+  -p "${HOST_PORT}:${HOST_PORT}" \
+  -v "${PROJECT_DIR}:/app" \
+  -w /app \
+  "${PROJECT_NAME}:amd64" \
+  go run "${ENTRY_PATH}"
+sleep 3
+
+# ========== 截图点 1: 编译验证 ==========
+echo ""
+echo "========== 截图点 1: 编译验证 =========="
+docker exec "${PROJECT_NAME}-test" go build ./... && echo "✅ 编译成功"
+
+# ========== 截图点 2: 依赖离线验证 ==========
+echo ""
+echo "========== 截图点 2: 依赖离线验证 =========="
+docker exec "${PROJECT_NAME}-test" sh -c 'go clean -cache && go build ./... 2>&1 | grep -i downloading || echo "✅ 无 downloading 字样"'
+
+# ========== 截图点 3: 缺陷 1 复现 ==========
+echo ""
+echo "========== 截图点 3: 缺陷 1 复现 =========="
+docker restart "${PROJECT_NAME}-test" && sleep 2
+for i in $(seq 1 20); do
+    curl -s -X POST "http://localhost:${HOST_PORT}/task" \
+        -H "Content-Type: application/json" \
+        -d "{\"id\":\"bug1-$i\",\"delay_sec\":10,\"payload\":\"t\"}" > /dev/null &
+    curl -s "http://localhost:${HOST_PORT}/task/bug1-$i" > /dev/null &
+    curl -s -X DELETE "http://localhost:${HOST_PORT}/task/bug1-$i" > /dev/null &
+done
+wait
+docker logs "${PROJECT_NAME}-test" 2>&1 | grep -E "(panic|concurrent map)" || echo "未触发缺陷 1"
+
+# ========== 截图点 4: 缺陷 2 复现 ==========
+echo ""
+echo "========== 截图点 4: 缺陷 2 复现 =========="
+docker restart "${PROJECT_NAME}-test" && sleep 2
+echo "请求 GET /stats..."
+curl -s "http://localhost:${HOST_PORT}/stats"
+echo ""
+docker logs "${PROJECT_NAME}-test" 2>&1 | grep -E "(panic|index out of range)" || echo "未触发缺陷 2"
+
+# ========== 截图点 5: 正常 API ==========
+echo ""
+echo "========== 截图点 5: 正常 API 响应 =========="
+echo "Health:" && curl -s "http://localhost:${HOST_PORT}/health" && echo ""
+echo "Create:" && curl -s -X POST "http://localhost:${HOST_PORT}/task" -H "Content-Type: application/json" -d '{"id":"ok","delay_sec":5}' && echo ""
+echo "Query:" && curl -s "http://localhost:${HOST_PORT}/task/ok" && echo ""
+
+# 清理
+docker stop "${PROJECT_NAME}-test" 2>/dev/null || true
+docker rm "${PROJECT_NAME}-test" 2>/dev/null || true
+
+echo ""
+echo "✅ 验证完成！请截取上述 5 个截图点的内容。"
+```
+
+---
+
+## 截图清单汇总
+
+| 截图编号 | 内容 | 预期结果 |
+|---------|------|---------|
+| 截图 1 | `go build ./...` | ✅ 编译成功，无错误输出 |
+| 截图 2 | 依赖离线验证 | ✅ 无 `downloading` 字样 |
+| 截图 3 | 缺陷 1 触发 | ❌ 出现 `concurrent map read and map write` panic |
+| 截图 4 | 缺陷 2 触发 | ❌ 出现 `index out of range [9] with length 0` panic |
+| 截图 5 | 正常 API 响应 | ✅ `/health` 返回 OK，`/task` 正常 CRUD |
+
+**注意**：截图 3 和截图 4 是核心验收内容，必须完整保留 panic 信息和 stack trace。

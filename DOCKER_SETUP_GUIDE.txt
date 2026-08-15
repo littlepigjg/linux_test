@@ -1,0 +1,234 @@
+# Docker 镜像构建与运行通用提示词（供其他 Agent 使用）
+
+## 目标
+在任意 Go 项目中，构建 Docker 镜像、运行容器并挂载项目目录，以便在容器内修改代码后实时同步到宿主机。
+
+## 前置条件
+- 项目根目录必须包含 benzhi.Dockerfile（评测专用 Dockerfile）
+- 本机已安装 Docker Engine
+- 容器网络可访问（或使用 --network=host）
+
+## Agent 执行步骤
+
+### 步骤 1：读取项目信息
+1. 读取 go.mod 获取 Go 版本号，格式：`go X.XX`
+2. 读取项目入口：检查 cmd/ 目录下有哪些子目录，或确认根目录是否有 main.go
+3. 读取 benzhi.Dockerfile 确认 FROM 镜像版本和 CMD 入口路径
+4. 若项目无 go.sum（仅用标准库），跳过 go mod download
+
+### 步骤 2：确定变量
+```
+PROJECT_NAME  = 项目目录名（不含特殊字符）
+PROJECT_DIR   = 项目根目录绝对路径
+ENTRY_PATH    = go run 入口路径（如 "./cmd/server" 或 "."）
+GO_VERSION    = go.mod 中的版本号（如 "1.22"）
+HOST_PORT     = 项目 API 监听端口（如 8080）
+```
+
+### 步骤 3：构建镜像（amd64）
+```bash
+cd "$PROJECT_DIR"
+
+# 构建前检查
+if [ ! -f benzhi.Dockerfile ]; then
+    echo "错误: 缺少 benzhi.Dockerfile"
+    exit 1
+fi
+
+# 检查 Docker 是否可用
+if ! docker info > /dev/null 2>&1; then
+    echo "错误: Docker 不可用"
+    exit 1
+fi
+
+# 构建镜像（amd64）
+docker build \
+  --network=host \
+  --platform linux/amd64 \
+  -t "${PROJECT_NAME}:amd64" \
+  .
+
+# 验证镜像构建成功
+docker images "${PROJECT_NAME}:amd64"
+```
+
+### 步骤 4：运行容器并挂载项目
+```bash
+# 清理同名旧容器（如果存在）
+docker stop "${PROJECT_NAME}-test" 2>/dev/null || true
+docker rm "${PROJECT_NAME}-test" 2>/dev/null || true
+
+# 运行容器（挂载项目目录 + 后台运行）
+docker run -d \
+  --name "${PROJECT_NAME}-test" \
+  -p "${HOST_PORT}:${HOST_PORT}" \
+  -v "${PROJECT_DIR}:/app" \
+  -w /app \
+  "${PROJECT_NAME}:amd64" \
+  go run "${ENTRY_PATH}"
+
+# 等待服务就绪
+sleep 3
+
+# 查看启动日志
+docker logs "${PROJECT_NAME}-test"
+```
+
+### 步骤 5：进入容器验证
+```bash
+# 进入容器交互模式
+docker exec -it "${PROJECT_NAME}-test" /bin/bash
+```
+
+容器内验证命令：
+```bash
+# 编译验证
+go build ./...
+
+# 测试
+go test ./...
+
+# 静态检查
+go vet ./...
+
+# 测试 API（如果项目有 HTTP 服务）
+curl -s http://localhost:${HOST_PORT}/health
+```
+
+### 步骤 6：测试 API（宿主机）
+```bash
+# 健康检查
+curl "http://localhost:${HOST_PORT}/health"
+
+# 测试业务 API（根据项目实际端点）
+curl -X POST "http://localhost:${HOST_PORT}/task" \
+  -H "Content-Type: application/json" \
+  -d '{"id":"test","delay_sec":5}'
+```
+
+### 步骤 7：清理
+```bash
+# 停止容器
+docker stop "${PROJECT_NAME}-test"
+
+# 删除容器
+docker rm "${PROJECT_NAME}-test"
+
+# 删除镜像（可选）
+docker rmi "${PROJECT_NAME}:amd64"
+```
+
+## benzhi.Dockerfile 标准模板
+
+```dockerfile
+FROM golang:X.XX
+
+WORKDIR /app
+
+# 有外部依赖时使用（有 go.sum 时取消注释）
+# COPY go.mod go.sum* ./
+# RUN go mod download
+
+# 复制源代码
+COPY . .
+
+# 编译验证
+RUN go build ./...
+
+# 启动命令
+CMD ["go", "run", "<入口路径>"]
+```
+
+模板中的占位符：
+- `X.XX` → 项目 Go 版本（从 go.mod 获取）
+- `<入口路径>` → 项目入口（如 `./cmd/server` 或 `.`）
+
+## 常见问题排查
+
+### 问题：network bridge not found
+原因：Docker 没有网络桥接权限。
+解决：构建时加 `--network=host` 参数。
+
+### 问题：端口被占用
+原因：HOST_PORT 已被其他进程使用。
+解决：修改 -p 参数中的宿主机端口，如 `-p 8081:8080`。
+
+### 问题：容器启动后立即退出
+原因：ENTRY_PATH 路径不正确或入口文件不存在。
+解决：检查 cmd/ 目录结构，确认 main.go 所在位置。
+
+### 问题：curl 连接被拒绝
+原因：容器内服务可能还未就绪或端口映射失败。
+解决：等待 3-5 秒后重试，或使用 `docker logs` 查看服务状态。
+
+### 问题：镜像体积过大
+原因：Dockerfile 中 COPY 了不需要的文件。
+解决：添加 .dockerignore 文件，排除 .git、vendor、编译产物等。
+
+## 双架构验证
+
+如果需要验证两种架构，分别执行：
+
+```bash
+# 构建 arm64 镜像
+docker build --network=host --platform linux/arm64 -t "${PROJECT_NAME}:arm64" .
+
+# 运行 arm64 容器
+docker run -d --name "${PROJECT_NAME}-arm64" -p 8081:${HOST_PORT} \
+  -v "${PROJECT_DIR}:/app" -w /app "${PROJECT_NAME}:arm64" \
+  go run "${ENTRY_PATH}"
+
+# 验证 arm64 架构
+docker exec "${PROJECT_NAME}-arm64" go version
+```
+
+## 一键脚本
+
+将以下内容保存为 `docker-setup.sh` 放到任意项目根目录，Agent 可直接执行：
+
+```bash
+#!/bin/bash
+set -e
+
+PROJECT_NAME="${1:-$(basename $(pwd))}"
+HOST_PORT="${2:-8080}"
+ENTRY_PATH="${3:-.}"
+PROJECT_DIR="$(pwd)"
+
+echo "项目: $PROJECT_NAME"
+echo "目录: $PROJECT_DIR"
+echo "入口: $ENTRY_PATH"
+echo "端口: $HOST_PORT"
+
+# 构建
+docker build --network=host --platform linux/amd64 -t "${PROJECT_NAME}:amd64" "$PROJECT_DIR"
+
+# 清理旧容器
+docker stop "${PROJECT_NAME}-test" 2>/dev/null || true
+docker rm "${PROJECT_NAME}-test" 2>/dev/null || true
+
+# 运行
+docker run -d \
+  --name "${PROJECT_NAME}-test" \
+  -p "${HOST_PORT}:${HOST_PORT}" \
+  -v "${PROJECT_DIR}:/app" \
+  -w /app \
+  "${PROJECT_NAME}:amd64" \
+  go run "${ENTRY_PATH}"
+
+sleep 3
+docker logs "${PROJECT_NAME}-test"
+echo "容器已启动: docker exec -it ${PROJECT_NAME}-test /bin/bash"
+```
+
+使用方式：
+```bash
+# 默认参数
+./docker-setup.sh
+
+# 指定项目名和端口
+./docker-setup.sh my-app 3000 ./cmd/server
+
+# 清理
+docker stop my-app-test && docker rm my-app-test
+```
