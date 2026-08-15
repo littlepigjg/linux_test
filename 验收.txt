@@ -21,6 +21,7 @@ export GOTOOLCHAIN=local
 run_regression() {
     go vet ./...
     go test -race ./...
+    
 }
 
 run_single_round_concur() {
