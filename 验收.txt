@@ -20,6 +20,7 @@ export GOTOOLCHAIN=local
 
 run_regression() {
     go vet ./...
+    
     go test -race ./...
     
 }
